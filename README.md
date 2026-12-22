@@ -91,7 +91,12 @@ the report; ids and selector names are.
   failure.
 - The parser's resource limits apply. A document that hits one (for example elements nested about
   255 levels deep, or a text node of about 10 MB) is reported as `unparseable` instead of being
-  searched in truncated form. Exact thresholds depend on the libxml2 version.
+  searched in truncated form. Exact thresholds depend on the libxml2 version bundled with lxml,
+  which can differ between platforms, so one document may be classified differently on two
+  machines.
+- libxml2 also differs between versions in how it repairs markup (for example, stray text may or
+  may not be wrapped in a `<p>`), which can change match counts. Extremely long tag or attribute
+  names (tens of thousands of characters) may be dropped or altered without notice.
 - `str` input is measured and parsed as UTF-8, whatever charset it declares. `bytes` are decoded as
   libxml2 detects; without a BOM or declared charset, non-ASCII text may be decoded wrongly. Decode
   such documents yourself and pass `str`.

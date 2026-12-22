@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from lxml import etree, html
 
 from selector_health import (
     InvalidSelector,
@@ -108,7 +109,22 @@ def test_ac04_error_only_reachable_on_real_document() -> None:
         evaluate({"a": "<p></p>"}, {"s": Selector("//p[secretfn()]", "xpath")})
 
 
-def test_ac05_no_external_access(tmp_path: Path) -> None:
+def test_ac05_no_external_access(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # libxml2 asks a parser's resolvers before loading any external resource.
+    requested: list[str] = []
+
+    class Recorder(etree.Resolver):
+        def resolve(self, url: str, pubid: str, context: Any) -> None:
+            requested.append(url)
+
+    original = html.HTMLParser
+
+    def recording_parser(**kwargs: Any) -> html.HTMLParser:
+        parser = original(**kwargs)
+        parser.resolvers.add(Recorder())
+        return parser
+
+    monkeypatch.setattr(html, "HTMLParser", recording_parser)
     secret = tmp_path / "secret.txt"
     secret.write_text("TOPSECRET")
     with socket.socket() as server:
@@ -127,12 +143,20 @@ def test_ac05_no_external_access(tmp_path: Path) -> None:
                 {"str": doc, "bytes": doc.encode()},
                 {
                     "leak": Selector("//*[contains(., 'TOPSECRET')]", "xpath"),
-                    "p": "p",
+                    # Some libxml2 versions add a <p> for the leftover "]>" of the doctype.
+                    "entity": Selector("//p[.='&e;']", "xpath"),
                 },
             )
             assert report.evaluated == 2
             assert report.selectors["leak"].total_nodes == 0
-            assert report.selectors["p"].total_nodes == 2
+            assert report.selectors["entity"].total_nodes == 2
+        assert requested == []
+        # Positive control: the hook does see a parser that loads external resources.
+        control = etree.XMLParser(load_dtd=True, no_network=True)
+        control.resolvers.add(Recorder())
+        with pytest.raises(etree.XMLSyntaxError):
+            etree.fromstring(f'<!DOCTYPE a SYSTEM "{secret.as_uri()}"><a>', control)
+        assert requested
         with pytest.raises(BlockingIOError):
             server.accept()
 
@@ -186,6 +210,66 @@ def test_ac06_parser_resource_limit_is_not_silent_truncation(content: str) -> No
     report = evaluate({"a": content}, {"s": "p"}, max_document_bytes=20_000_000)
     assert report.unparseable == ("a",)
     assert report.evaluated == 0
+
+
+BIG = "a" * 11_000_000
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        f"<p>{BIG}</p><p>after</p>",
+        f"<p title='{BIG}'></p><p>after</p>",
+        f"<p></p><!--{BIG}--><p>after</p>",
+        f"<p></p><?x {BIG}?><p>after</p>",
+        f"<script>{BIG}</script><p>after</p>",
+        f"<style>{BIG}</style><p>after</p>",
+    ],
+    ids=["text", "attribute", "comment", "pi", "script", "style"],
+)
+@pytest.mark.parametrize("as_bytes", [False, True], ids=["str", "bytes"])
+def test_ac06_big_content_is_complete_or_unparseable(content: str, as_bytes: bool) -> None:
+    # Which limits exist depends on the libxml2 version bundled with lxml.
+    size = len(BIG)
+    complete = (
+        f"//p[.='after'] and (//*[string-length(text()) >= {size}]"
+        f" or //@*[string-length() >= {size}] or //comment()[string-length() >= {size}]"
+        f" or //processing-instruction()[string-length() >= {size}])"
+    )
+    report = evaluate(
+        {"a": content.encode() if as_bytes else content},
+        {"all": Selector(f"/html[{complete}]", "xpath")},
+        max_document_bytes=20_000_000,
+    )
+    assert report.unparseable == ("a",) or report.selectors["all"].total_nodes == 1
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"<p>a\xff\xfe</p>",
+        b'<meta charset="utf-8"><p title="\xff">a\xc3</p><\xffx>q</\xffx><!--\xff-->',
+        b'<p>\xc3\xa9\xff</p><meta charset="utf-8"><p title="\xff">\xff</p>',
+        b'\xef\xbb\xbf<p title="\xff">a\xff</p>',
+        b'<meta charset="utf-8"><p>\xed\xa0\x80</p>',
+        '<p title="\ud800">a\udfff</p><\ud800x>q</\ud800x>',
+    ],
+)
+def test_invalid_encoding_can_be_read_back(content: str | bytes) -> None:
+    report = evaluate(
+        {"a": content},
+        {
+            "text": "*",
+            "attr": Selector("*", extract="attr:title"),
+            "strings": Selector("//text() | //@* | //comment()", "xpath"),
+        },
+    )
+    assert report.documents == 1
+
+
+def test_unknown_charset_name_is_not_taken_for_a_limit() -> None:
+    report = evaluate({"a": b'<meta charset="huge too long"><p>a</p>'}, {"p": "p"})
+    assert report.selectors["p"].total_nodes == 1
 
 
 def test_ac06_duplicate_ids() -> None:

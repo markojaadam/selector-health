@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -13,6 +14,8 @@ from lxml.cssselect import CSSSelector
 from ._report import SelectorReport, SelectorStats
 
 _UNSUPPORTED = "XPath must yield a list of nodes or strings"
+# How libxml2 versions word the limits after which they drop content and carry on.
+_LIMIT_MESSAGE = re.compile(r"too long|too big|huge|excessive depth", re.IGNORECASE)
 
 
 class InvalidSelector(ValueError):
@@ -127,14 +130,24 @@ def _parse(data: bytes, encoding: str | None) -> html.HtmlElement | None:
         root = html.document_fromstring(data, parser=parser)
     except etree.LxmlError:
         return None
-    # libxml2 recovers from a resource limit by silently dropping the rest of the document.
-    for entry in parser.error_log:
-        if entry.level_name == "FATAL" and (
-            entry.type_name in ("ERR_RESOURCE_LIMIT", "ERR_NO_MEMORY")
-            or "XML_PARSE_HUGE" in entry.message
-        ):
-            return None
+    if any(_lost_content(entry) for entry in parser.error_log):
+        return None
     return root
+
+
+def _lost_content(entry: Any) -> bool:
+    """Whether a parser log entry reports a resource limit.
+
+    libxml2 recovers from these by silently dropping content. Depending on the version they
+    are logged as errors or as fatal errors, under various codes.
+    """
+    if entry.type_name in ("ERR_RESOURCE_LIMIT", "ERR_NO_MEMORY"):
+        return True
+    # The unsupported-encoding message quotes the document, so it must not be matched.
+    return (
+        entry.type_name != "ERR_UNSUPPORTED_ENCODING"
+        and _LIMIT_MESSAGE.search(entry.message) is not None
+    )
 
 
 def _is_empty(node: Any, extract: str) -> bool:
@@ -220,7 +233,9 @@ def evaluate(
             oversized.append(doc_id)
             continue
         if isinstance(content, str):
-            data, encoding = content.encode("utf-8", "surrogatepass"), "utf-8"
+            # Lone surrogates are replaced: some libxml2 versions keep invalid UTF-8 in the
+            # tree when the encoding is forced, and reading it back then fails.
+            data, encoding = content.encode("utf-8", "replace"), "utf-8"
         else:
             data, encoding = content, None
         if len(data) > max_document_bytes:
