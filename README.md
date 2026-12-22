@@ -2,8 +2,6 @@
 
 Measure CSS and XPath selector behavior on an offline HTML corpus.
 
-Status: pre-release.
-
 Scraper selectors can stop matching, or start matching empty nodes, without raising any error.
 `selector-health` runs a set of CSS and XPath selectors over many saved HTML documents and reports
 how often each one matches, how many nodes it matches per document and how often the values are
