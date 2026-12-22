@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -15,7 +16,27 @@ from ._report import SelectorReport, SelectorStats
 
 _UNSUPPORTED = "XPath must yield a list of nodes or strings"
 # How libxml2 versions word the limits after which they drop content and carry on.
-_LIMIT_MESSAGE = re.compile(r"too long|too big|huge|excessive depth", re.IGNORECASE)
+# Non-fatal messages can quote the document (tag names, comments), so those are anchored.
+_FATAL_LIMIT = re.compile(r"too long|too big|huge|excessive depth|resource limit", re.IGNORECASE)
+_ERROR_LIMIT = re.compile(
+    r"(?:comment too (?:long|big)|attribute value too long|AttValue length too long"
+    r"|name too long|PI \S+ too long|xmlSAX2Characters: huge)",
+    re.IGNORECASE,
+)
+# Before 2.13, libxml2 stops logging after 100 errors, fatal ones included.
+_ERROR_LOG_CAPPED = etree.LIBXML_VERSION < (2, 13, 0)
+# Its depth and size limits can then only be recognised by what they leave behind.
+_NEAR_DEPTH_LIMIT = etree.XPath("boolean(" + "/*" * 254 + ")")
+_SIZE_LIMIT = 10_000_000
+_DECLARED_UTF8 = re.compile(rb"charset\s*=\s*[\"']?\s*utf-?8", re.IGNORECASE)
+# UTF-32 before UTF-16: their little-endian marks share a prefix.
+_BOMS = (
+    (codecs.BOM_UTF32_LE, "utf-32"),
+    (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF8, "utf-8"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
 
 
 class InvalidSelector(ValueError):
@@ -48,7 +69,10 @@ class Selector:
                 prefix != "attr"
                 or not sep
                 or not name
-                or any(c.isspace() or c in "{}\0" or "\ud800" <= c <= "\udfff" for c in name)
+                or any(
+                    c <= " " or c.isspace() or c in "{}\ufffe\uffff" or "\ud800" <= c <= "\udfff"
+                    for c in name
+                )
             ):
                 raise ValueError("extract must be 'text', 'html' or 'attr:NAME'")
 
@@ -115,7 +139,7 @@ def _compile(name: str, selector: Selector) -> etree.XPath:
         if selector.kind == "css":
             return CSSSelector(selector.expr, translator="html")
         compiled = etree.XPath(selector.expr, smart_strings=False)
-    except (SelectorError, etree.LxmlError, ValueError):
+    except (SelectorError, etree.LxmlError, ValueError, RecursionError):
         raise InvalidSelector(f"selector {name!r} does not compile") from None
     # Scalar results, unknown functions and unbound prefixes only show up on evaluation.
     _run(name, compiled, html.Element("html"))
@@ -123,6 +147,10 @@ def _compile(name: str, selector: Selector) -> etree.XPath:
 
 
 def _parse(data: bytes, encoding: str | None) -> html.HtmlElement | None:
+    """Parse one document; ``None`` if it cannot be searched in full.
+
+    ``encoding`` is ``None`` for caller bytes, whose encoding libxml2 detects.
+    """
     if not data.strip():
         return None
     parser = html.HTMLParser(no_network=True, encoding=encoding)
@@ -130,9 +158,52 @@ def _parse(data: bytes, encoding: str | None) -> html.HtmlElement | None:
         root = html.document_fromstring(data, parser=parser)
     except etree.LxmlError:
         return None
-    if any(_lost_content(entry) for entry in parser.error_log):
+    log = list(parser.error_log)
+    if any(_lost_content(entry) for entry in log):
+        return None
+    if (
+        _ERROR_LOG_CAPPED
+        and sum(entry.level_name != "WARNING" for entry in log) >= 100
+        and (len(data) > _SIZE_LIMIT or _NEAR_DEPTH_LIMIT(root))
+    ):
+        return None
+    if encoding is not None:
+        return root
+    codec = _codec(data, root)
+    if codec == "utf-8" and not _decodes(data, codec):
+        declared = data.startswith(codecs.BOM_UTF8) or _DECLARED_UTF8.search(data)
+        if declared or any(entry.type_name == "ERR_INVALID_ENCODING" for entry in log):
+            # Older libxml2 keeps the invalid bytes in the tree, where reading them fails.
+            return _parse(data.decode("utf-8", "replace").encode("utf-8"), "utf-8")
+    # libxml2 stops at the first byte it cannot convert. Some versions do not log that.
+    elif codec is not None and not _decodes(data, codec):
+        return None
+    if any(
+        entry.type_name == "ERR_INVALID_ENCODING" and entry.level_name == "FATAL" for entry in log
+    ):
         return None
     return root
+
+
+def _codec(data: bytes, root: html.HtmlElement) -> str | None:
+    """The Python name of the encoding of parsed bytes, if it is known."""
+    for bom, codec in _BOMS:
+        if data.startswith(bom):
+            return codec
+    try:
+        return codecs.lookup(root.getroottree().docinfo.encoding or "").name
+    except (LookupError, ValueError):
+        return None
+
+
+def _decodes(data: bytes, codec: str) -> bool:
+    try:
+        data.decode(codec)
+    except UnicodeError:
+        return False
+    except LookupError:  # not a text encoding, so it says nothing about the document
+        return True
+    return True
 
 
 def _lost_content(entry: Any) -> bool:
@@ -143,11 +214,11 @@ def _lost_content(entry: Any) -> bool:
     """
     if entry.type_name in ("ERR_RESOURCE_LIMIT", "ERR_NO_MEMORY"):
         return True
-    # The unsupported-encoding message quotes the document, so it must not be matched.
-    return (
-        entry.type_name != "ERR_UNSUPPORTED_ENCODING"
-        and _LIMIT_MESSAGE.search(entry.message) is not None
-    )
+    if entry.type_name == "ERR_UNSUPPORTED_ENCODING":  # quotes the document
+        return False
+    if entry.level_name == "FATAL":
+        return _FATAL_LIMIT.search(entry.message) is not None
+    return _ERROR_LIMIT.match(entry.message) is not None
 
 
 def _is_empty(node: Any, extract: str) -> bool:

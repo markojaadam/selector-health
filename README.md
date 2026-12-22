@@ -62,7 +62,7 @@ error that depends on document content is raised when such a document is reached
 | --- | --- |
 | `documents` | Documents supplied |
 | `evaluated` | Documents parsed and searched |
-| `unparseable` | Ids of blank documents and parser failures |
+| `unparseable` | Ids of documents that are blank or cannot be parsed in full |
 | `oversized` | Ids of documents over `max_document_bytes` |
 | `selectors[name]` | Statistics below |
 
@@ -87,19 +87,24 @@ the report; ids and selector names are.
 
 - No fetching, anti-bot features, JavaScript rendering or selector repair.
 - lxml repairs most broken input, so `unparseable` does not mean "all malformed documents". It
-  covers blank input, input with no element (for example only a comment or doctype) and parser
+  covers blank input, input with no element (for example only a comment or doctype), `bytes` that
+  cannot be decoded in their charset (libxml2 would drop the rest of the document) and parser
   failure.
 - The parser's resource limits apply. A document that hits one (for example elements nested about
   255 levels deep, or a text node of about 10 MB) is reported as `unparseable` instead of being
   searched in truncated form. Exact thresholds depend on the libxml2 version bundled with lxml,
   which can differ between platforms, so one document may be classified differently on two
-  machines.
+  machines. libxml2 before 2.13 (for example in lxml's Windows wheels) stops logging after 100
+  errors; there, a document with that many is also `unparseable` if it is nested about 253 levels
+  deep or is over 10,000,000 bytes.
 - libxml2 also differs between versions in how it repairs markup (for example, stray text may or
   may not be wrapped in a `<p>`), which can change match counts. Extremely long tag or attribute
   names (tens of thousands of characters) may be dropped or altered without notice.
 - `str` input is measured and parsed as UTF-8, whatever charset it declares. `bytes` are decoded as
   libxml2 detects; without a BOM or declared charset, non-ASCII text may be decoded wrongly. Decode
-  such documents yourself and pass `str`.
+  such documents yourself and pass `str`. Invalid sequences in UTF-8 `bytes` that have a BOM or
+  declare the charset become U+FFFD. Other charsets are checked with Python's codec of the same
+  name, which may differ from libxml2 in rare characters.
 - The HTML parser lowercases element and attribute names, so write `attr:NAME` in lowercase.
 - CSS pseudo-elements such as `::text` and `::attr()` are not supported; use `extract`.
 

@@ -272,6 +272,81 @@ def test_unknown_charset_name_is_not_taken_for_a_limit() -> None:
     assert report.selectors["p"].total_nodes == 1
 
 
+@pytest.mark.parametrize(
+    "charset", ["shift_jis", "windows-1252", "us-ascii", "euc-kr", "big5", "utf-7"]
+)
+def test_undecodable_bytes_are_not_silent_truncation(charset: str) -> None:
+    content = f'<meta charset="{charset}"><p>a'.encode() + b"\x81\xff</p><p>after</p>"
+    report = evaluate({"a": content}, {"p": "p"})
+    assert report.unparseable == ("a",)
+
+
+def test_truncated_utf16_is_unparseable() -> None:
+    content = "<p>a".encode("utf-16") + b"\x00\xd8" + "</p><p>b</p>".encode("utf-16-le")
+    assert evaluate({"a": content}, {"p": "p"}).unparseable == ("a",)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "<p>日本</p><p>after</p>".encode("shift_jis").join([b'<meta charset="shift_jis">', b""]),
+        "<p>é</p><p>after</p>".encode("utf-16"),
+        b'<meta charset="utf-8"><p>a\xff</p><p>after</p>',
+        b"\xef\xbb\xbf<p>a\xff</p><p>after</p>",
+    ],
+    ids=["shift_jis", "utf-16", "bad-utf-8", "bad-utf-8-bom"],
+)
+def test_decodable_or_replaceable_bytes_are_evaluated(content: bytes) -> None:
+    report = evaluate({"a": content}, {"all": "p", "text": Selector("//p/text()", "xpath")})
+    assert report.evaluated == 1
+    assert report.selectors["all"].total_nodes == 2
+    assert report.selectors["text"].empty_values == 0
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "<p>x</p></huge>",
+        "<p>x</p></too-big>",
+        "<huge></huge><p>x</p>",
+        "<p huge=1 huge=2>x</p>",
+        "<p>x</p><!-- huge, too long",
+    ],
+)
+def test_document_names_are_not_taken_for_a_limit(content: str) -> None:
+    report = evaluate({"a": content}, {"p": "p"})
+    assert report.selectors["p"].total_nodes == 1
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "<div>" * 3000 + "</div>" * 3000 + "<p>after</p>",
+        "<p>" + "a" * 11_000_000 + "</p><p>after</p>",
+    ],
+    ids=["depth", "text-size"],
+)
+def test_ac06_limit_after_many_errors(tail: str) -> None:
+    # Older libxml2 stops logging after 100 errors.
+    report = evaluate(
+        {"a": "</b>" * 500 + tail},
+        {"after": Selector("//p[.='after']", "xpath")},
+        max_document_bytes=20_000_000,
+    )
+    assert report.unparseable == ("a",) or report.selectors["after"].total_nodes == 1
+
+
+def test_many_errors_alone_are_not_a_limit() -> None:
+    report = evaluate({"a": "</b>" * 500 + "<p>x</p>"}, {"p": "p"})
+    assert report.selectors["p"].total_nodes == 1
+
+
+@pytest.mark.parametrize("expr", ["div " * 5000 + "p", "p" + ".a" * 100_000])
+def test_ac04_too_complex_css(expr: str) -> None:
+    with pytest.raises(InvalidSelector, match="'s'"):
+        evaluate({}, {"s": expr})
+
+
 def test_ac06_duplicate_ids() -> None:
     with pytest.raises(ValueError, match="duplicate") as info:
         evaluate([("private-id", "<p/>"), ("private-id", "")], {"s": "p"})
@@ -331,6 +406,8 @@ def test_malformed_arguments(args: Any, kwargs: Any, error: type[Exception]) -> 
         {"extract": "attr:"},
         {"extract": "attr:a b"},
         {"extract": "attr:{x"},
+        {"extract": "attr:\x01"},
+        {"extract": "attr:\uffff"},
     ],
 )
 def test_invalid_selector_object(kwargs: Any) -> None:
