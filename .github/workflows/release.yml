@@ -1,4 +1,4 @@
-# Publishes on a v* tag. Requires the PYPI_TOKEN Actions secret.
+# Publishes on a v* tag via a PyPI Trusted Publisher (workflow release.yml, no environment).
 name: Release
 on:
   push:
@@ -26,11 +26,11 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
     steps:
       - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          password: ${{ secrets.PYPI_TOKEN }}
