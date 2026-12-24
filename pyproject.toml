@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "selector-health"
-version = "0.1.1"
+version = "0.1.2"
 description = "Measure CSS and XPath selector behavior on an offline HTML corpus."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -18,6 +18,11 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = ["cssselect>=1.2", "lxml>=5"]
+
+[project.urls]
+Repository = "https://github.com/markojaadam/selector-health"
+Issues = "https://github.com/markojaadam/selector-health/issues"
+Changelog = "https://github.com/markojaadam/selector-health/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.8", "mypy>=1.13", "types-lxml"]
